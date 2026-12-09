@@ -1,0 +1,187 @@
+"""
+KRX 거래량 급증 종목 스캐너
+- 기준: 당일 KRX 정규장(15:30 마감) 직후 거래량 >= 직전 5거래일 평균 거래량 x 2
+- 대상: 코스피 + 코스닥 (코넥스 제외), 시가총액 1,000억원 이상
+- 결과: results/latest.json, results/YYYYMMDD.json 저장 (Claude 예약 작업이 읽어 알림 발송)
+- 스냅샷: snapshots/YYYYMMDD.csv 에 당일 15:30 기준 거래량 저장
+  -> 2026.9.14 이후 KRX 애프터마켓(16~20시) 거래량이 일별 확정치에 섞이므로,
+     자체 스냅샷이 쌓이면 "15:30 기준 vs 15:30 기준"으로 같은 조건 비교
+"""
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+from pykrx import stock
+
+KST = timezone(timedelta(hours=9))
+RATIO = float(os.environ.get("SURGE_RATIO", "2.0"))
+MIN_MCAP = int(os.environ.get("MIN_MCAP", str(100_000_000_000)))  # 1,000억원
+LOOKBACK = int(os.environ.get("LOOKBACK_DAYS", "5"))
+MARKETS = ["KOSPI", "KOSDAQ"]
+
+ROOT = Path(__file__).resolve().parent
+RESULTS = ROOT / "results"
+SNAPSHOTS = ROOT / "snapshots"
+RESULTS.mkdir(exist_ok=True)
+SNAPSHOTS.mkdir(exist_ok=True)
+
+
+def fetch_cap(date: str) -> pd.DataFrame:
+    """해당 일자 코스피+코스닥 전종목 시가총액/거래량. 휴장일이면 빈 DataFrame."""
+    frames = []
+    for m in MARKETS:
+        for attempt in range(3):
+            try:
+                df = stock.get_market_cap_by_ticker(date, market=m)
+                break
+            except Exception as e:  # 네트워크/스크래핑 일시 오류 재시도
+                print(f"[warn] {date} {m} 조회 실패({attempt+1}/3): {e}")
+                time.sleep(5)
+        else:
+            raise RuntimeError(f"{date} {m} 시가총액 조회 3회 실패")
+        if df is None or df.empty:
+            continue
+        df = df.copy()
+        df["시장"] = m
+        frames.append(df)
+        time.sleep(1)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames)
+    if out["거래량"].sum() == 0:
+        return pd.DataFrame()
+    return out
+
+
+def fetch_change(date: str) -> pd.Series:
+    parts = []
+    for m in MARKETS:
+        try:
+            df = stock.get_market_ohlcv_by_ticker(date, market=m)
+            if df is not None and not df.empty:
+                parts.append(df["등락률"])
+        except Exception as e:
+            print(f"[warn] 등락률 조회 실패 {m}: {e}")
+        time.sleep(1)
+    if not parts:
+        return pd.Series(dtype=float)
+    s = pd.concat(parts)
+    return s[~s.index.duplicated()]
+
+
+def previous_volumes(today: str, n: int):
+    """직전 n거래일 거래량. 자체 스냅샷(15:30 기준)이 있으면 우선 사용."""
+    vols, used = [], []
+    d = datetime.strptime(today, "%Y%m%d")
+    tries = 0
+    while len(vols) < n and tries < 20:
+        d -= timedelta(days=1)
+        tries += 1
+        ds = d.strftime("%Y%m%d")
+        snap = SNAPSHOTS / f"{ds}.csv"
+        if snap.exists():
+            s = pd.read_csv(snap, dtype={"티커": str}).set_index("티커")["거래량"]
+            vols.append(s)
+            used.append((ds, "snapshot_1530"))
+            continue
+        df = fetch_cap(ds)
+        if df.empty:
+            continue  # 휴장일
+        vols.append(df["거래량"])
+        used.append((ds, "krx_final"))
+    if len(vols) < n:
+        raise RuntimeError(f"직전 {n}거래일 데이터를 찾지 못함 (찾은 일수 {len(vols)})")
+    return pd.concat(vols, axis=1), used
+
+
+def write_result(payload: dict, today: str):
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    (RESULTS / f"{today}.json").write_text(text, encoding="utf-8")
+    (RESULTS / "latest.json").write_text(text, encoding="utf-8")
+
+
+def main():
+    now = datetime.now(KST)
+    today = os.environ.get("TARGET_DATE") or now.strftime("%Y%m%d")
+    base = {
+        "date": today,
+        "run_at_kst": now.strftime("%Y-%m-%d %H:%M"),
+        "criteria": {
+            "ratio": RATIO,
+            "lookback_trading_days": LOOKBACK,
+            "min_market_cap_krw": MIN_MCAP,
+            "markets": MARKETS,
+            "basis": "KRX 단독, 정규장 마감(15:30) 직후 스냅샷",
+        },
+    }
+
+    cur = fetch_cap(today)
+    if cur.empty:
+        base.update(status="holiday", message="휴장일 또는 당일 데이터 없음", hits=[])
+        write_result(base, today)
+        print("휴장일 — 종료")
+        return
+
+    # 당일 15:30 기준 스냅샷 저장 (이후 기준선으로 재사용)
+    cur[["거래량"]].rename_axis("티커").reset_index().to_csv(
+        SNAPSHOTS / f"{today}.csv", index=False
+    )
+
+    prev, used = previous_volumes(today, LOOKBACK)
+    avg = prev.mean(axis=1)
+
+    df = cur.join(avg.rename("평균거래량"), how="inner")
+    df = df[(df["시가총액"] >= MIN_MCAP) & (df["평균거래량"] > 0)]
+    df["배수"] = df["거래량"] / df["평균거래량"]
+    hits = df[df["배수"] >= RATIO].sort_values("배수", ascending=False)
+
+    chg = fetch_change(today)
+    rows = []
+    for tk, r in hits.iterrows():
+        try:
+            name = stock.get_market_ticker_name(tk)
+        except Exception:
+            name = tk
+        rows.append({
+            "ticker": tk,
+            "name": name,
+            "market": r["시장"],
+            "ratio": round(float(r["배수"]), 2),
+            "volume": int(r["거래량"]),
+            "avg_volume_5d": int(r["평균거래량"]),
+            "change_pct": round(float(chg.get(tk, float("nan"))), 2) if tk in chg.index else None,
+            "close": int(r["종가"]),
+            "trading_value_krw": int(r["거래대금"]),
+            "market_cap_krw": int(r["시가총액"]),
+        })
+
+    base.update(
+        status="ok",
+        universe_count=int(len(df)),
+        hit_count=len(rows),
+        baseline_days=[{"date": d, "source": s} for d, s in used],
+        hits=rows,
+    )
+    write_result(base, today)
+    print(f"완료: 대상 {len(df)}종목 중 {len(rows)}종목 해당")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        now = datetime.now(KST)
+        today = os.environ.get("TARGET_DATE") or now.strftime("%Y%m%d")
+        write_result({
+            "date": today,
+            "run_at_kst": now.strftime("%Y-%m-%d %H:%M"),
+            "status": "error",
+            "message": str(e)[:500],
+            "hits": [],
+        }, today)
+        print(f"[error] {e}")
+        sys.exit(1)

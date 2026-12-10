@@ -3,7 +3,7 @@ name: KRX volume surge scan
 on:
   schedule:
     # 평일 15:50 KST (= 06:50 UTC). GitHub 예약 실행은 수 분~수십 분 늦어질 수 있음
-    - cron: "50 6 * * 1-5"
+    - cron: "35 6 * * 1-5"
   workflow_dispatch:
     inputs:
       target_date:

@@ -2,8 +2,12 @@ name: KRX volume surge scan
 
 on:
   schedule:
-    # 평일 15:50 KST (= 06:50 UTC). GitHub 예약 실행은 수 분~수십 분 늦어질 수 있음
+    # 평일 15:35 / 16:05 / 16:35 KST (= 06:35 / 07:05 / 07:35 UTC)
+    # GitHub 예약 실행은 늦어지거나 빠질 수 있어 3번 걸어 둠.
+    # 이미 status=ok 결과가 있으면 스크립트가 건너뜀, 15:30 이전 실행은 아무것도 쓰지 않음
     - cron: "35 6 * * 1-5"
+    - cron: "5 7 * * 1-5"
+    - cron: "35 7 * * 1-5"
   workflow_dispatch:
     inputs:
       target_date:
@@ -12,6 +16,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: volume-surge-scan
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -39,5 +47,6 @@ jobs:
           git config user.name "volume-surge-bot"
           git config user.email "actions@users.noreply.github.com"
           git add results snapshots
-          git commit -m "scan $(TZ=Asia/Seoul date +%Y-%m-%d)" || echo "no changes"
+          git commit -m "scan $(TZ=Asia/Seoul date +%Y-%m-%d)" || { echo "no changes"; exit 0; }
+          git pull --rebase origin main
           git push

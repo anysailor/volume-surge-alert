@@ -150,11 +150,35 @@ def main():
         },
     }
 
+    auto = not os.environ.get("TARGET_DATE")  # 예약 실행(기준일 미지정)
+    if auto:
+        # 1) 장 마감 전 실행(예: 전날 예약분이 늦게 실행된 경우)은 아무것도 쓰지 않고 종료
+        #    -> latest.json을 '휴장'으로 덮어써 알림 작업이 오판하는 문제 방지
+        if (now.hour, now.minute) < (15, 30):
+            print(f"[skip] 장 마감 전 실행({now:%H:%M} KST) — 결과 파일을 쓰지 않음")
+            return
+        # 2) 같은 날 여러 예약(15:35/16:05/16:35) 중 이미 성공한 결과가 있으면 건너뜀
+        #    (늦은 실행이 애프터마켓 거래량으로 스냅샷을 덮어쓰는 것도 방지)
+        done = RESULTS / f"{today}.json"
+        if done.exists():
+            try:
+                if json.loads(done.read_text(encoding="utf-8")).get("status") == "ok":
+                    print(f"[skip] {today} 결과가 이미 있음(status=ok)")
+                    return
+            except Exception:
+                pass
+
     cur = fetch_cap(today)
     if cur.empty:
-        base.update(status="holiday", message="휴장일 또는 당일 데이터 없음", hits=[])
+        if datetime.strptime(today, "%Y%m%d").weekday() >= 5:
+            base.update(status="holiday", message="주말 휴장", hits=[])
+        else:
+            # 평일인데 데이터가 비어 있으면 KRX 미갱신일 수도, 평일 휴장일 수도 있음
+            base.update(status="no_data",
+                        message="평일인데 당일 데이터 없음 (KRX 데이터 미갱신 또는 평일 휴장일)",
+                        hits=[])
         write_result(base, today)
-        print("휴장일 — 종료")
+        print(f"{base['status']} — 종료")
         return
 
     # 당일 15:30 기준 스냅샷 저장 (이후 기준선으로 재사용)

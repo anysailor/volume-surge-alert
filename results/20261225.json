@@ -1,0 +1,18 @@
+{
+  "date": "20261225",
+  "run_at_kst": "2026-12-25 23:15",
+  "criteria": {
+    "ratio": 2.0,
+    "lookback_trading_days": 5,
+    "min_market_cap_krw": 100000000000,
+    "min_trading_value_krw": 20000000000,
+    "markets": [
+      "KOSPI",
+      "KOSDAQ"
+    ],
+    "basis": "KRX 단독, 정규장 마감(15:30) 직후 스냅샷"
+  },
+  "status": "no_data",
+  "message": "평일인데 당일 데이터 없음 (KRX 데이터 미갱신 또는 평일 휴장일)",
+  "hits": []
+}
